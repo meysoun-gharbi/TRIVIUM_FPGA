@@ -4,11 +4,15 @@ use IEEE.NUMERIC_STD.ALL;
 
 -- Testbench auto-verifiant du wrapper : le "PC" emet des trames UART bit a bit,
 -- un recepteur UART independant relit la ligne TX de la carte.
-entity Trivium_UART_Wrapper_tb is end entity;
+-- Format de trame : A5 | MODE | KEY(10) | IV(10) | LEN_H | LEN_L | DATA(N)
+-- MODE_BYTE selectionne le facteur (x01, x08, x10, x20, x40).
+entity Trivium_UART_Wrapper_tb is
+    generic ( MODE_BYTE : integer := 16#08#;
+              CPB       : integer := 32 );     -- cycles par bit en simulation (>= 24 pour le mode x1 ; 868 = 115200 bauds reels)
+end entity;
 
 architecture sim of Trivium_UART_Wrapper_tb is
     constant CLK_PERIOD : time    := 10 ns;
-    constant CPB        : integer := 16;                  -- cycles par bit (simulation rapide)
     constant BIT_T      : time    := CPB * CLK_PERIOD;
 
     signal clk : std_logic := '0';
@@ -37,7 +41,7 @@ begin
 
     dut : entity work.Trivium_UART_Wrapper
         generic map ( CLK_FREQ_HZ => CPB * 1_000_000, BAUD => 1_000_000,
-                      TIMEOUT_CYCLES => 3000, ESTREAM_CONV => true )
+                      TIMEOUT_CYCLES => 190 * CPB, ESTREAM_CONV => true )
         port map ( clk => clk, rst => rst, uart_rx_pin => rx_line,
                    uart_tx_pin => tx_line, led => led );
 
@@ -69,6 +73,7 @@ begin
                 std_logic_vector(to_unsigned(pt'length, 16));
         begin
             uart_send(x"A5");
+            uart_send(std_logic_vector(to_unsigned(MODE_BYTE, 8)));
             for i in k'range  loop uart_send(k(i));  end loop;
             for i in iv'range loop uart_send(iv(i)); end loop;
             uart_send(n(15 downto 8));
@@ -115,27 +120,35 @@ begin
         expect("apres octets parasites", EXP1N, s0);
 
         -- 4. trame interrompue : timeout, puis reprise normale
-        uart_send(x"A5");
+        uart_send(x"A5"); uart_send(std_logic_vector(to_unsigned(MODE_BYTE, 8)));
         for i in 0 to 4 loop uart_send(K1(i)); end loop;
-        wait for 4000 * CLK_PERIOD;
+        wait for 250 * CPB * CLK_PERIOD;
         assert led(3) = '1' report "timeout non signale (LED3)" severity failure;
         assert led(0) = '1' report "retour a l'etat pret attendu apres timeout" severity failure;
         s0 := got_cnt; send_frame(K2, IV2, PTL(0 to 15));
         expect("apres timeout", CTL(0 to 15), s0);
 
         -- 5. longueur nulle : trame abandonnee, puis reprise normale
-        uart_send(x"A5");
+        uart_send(x"A5"); uart_send(std_logic_vector(to_unsigned(MODE_BYTE, 8)));
         for i in K1'range  loop uart_send(K1(i));  end loop;
         for i in IV1'range loop uart_send(IV1(i)); end loop;
         uart_send(x"00"); uart_send(x"00");
-        wait for 500 * CLK_PERIOD;
+        wait for 32 * CPB * CLK_PERIOD;
         s0 := got_cnt; send_frame(K1, IV1, ZERO8);
         expect("apres longueur nulle", EXP1, s0);
 
         -- bilan : aucun octet en trop, aucune erreur RX (overrun / stop bit)
-        wait for 2000 * CLK_PERIOD;
+        wait for 125 * CPB * CLK_PERIOD;
         assert got_cnt = s0 + 8 report "octets de sortie en trop" severity failure;
         assert led(2) = '0' report "erreur RX signalee (LED2)" severity failure;
+
+        -- 6. code MODE invalide : trame rejetee, LED2 allumee, puis reprise normale
+        uart_send(x"A5"); uart_send(x"07");
+        wait for 13 * CPB * CLK_PERIOD;
+        assert led(2) = '1' report "mode invalide non signale (LED2)" severity failure;
+        assert led(0) = '1' report "retour a S_SYNC attendu apres mode invalide" severity failure;
+        s0 := got_cnt; send_frame(K1, IV1, ZERO8);
+        expect("apres mode invalide", EXP1, s0);
         report "TEST PASSED";
         std.env.stop;
     end process;
